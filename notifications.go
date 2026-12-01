@@ -245,7 +245,9 @@ func (c *Composite) callbacksForComponent(frontend *mcp.ServerSession, cfg *conf
 		})
 		if !queued && cfg.PartialAuthorization {
 			// Pending catalogs are uncached so each request checks its own grants.
-			// Notify active listeners to rediscover the changed ready component.
+			// Their ready components are kept for reuse, so drop those views before
+			// notifying active listeners to rediscover the changed ready component.
+			c.registry.InvalidateComponent(componentName)
 			for _, server := range c.bindings.matching(fingerprint, componentName) {
 				notifyFeatureChanged(server, family)
 			}
