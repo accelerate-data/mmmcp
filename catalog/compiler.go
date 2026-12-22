@@ -97,6 +97,10 @@ func compile(ctx context.Context, cfg *config.Config, discoverer component.Disco
 			result.tools = append(result.tools, authorizationTool())
 		}
 	}
+	result.discovered = make([]*component.Features, len(discovered))
+	for i := range discovered {
+		result.discovered[i] = discovered[i].features
+	}
 	compiled, err := newCatalog(result)
 	if err != nil || !cfg.ToolSearch {
 		return compiled, err

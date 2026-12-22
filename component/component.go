@@ -35,6 +35,11 @@ type Features struct {
 	Prompts           []*mcp.Prompt
 	Resources         []*mcp.Resource
 	ResourceTemplates []*mcp.ResourceTemplate
+	// TTL is the smallest ttlMs among the list results discovery read. It is zero when no list was read, or a result
+	// carried a ttlMs of zero or none.
+	TTL time.Duration
+	// ListChanged is the families whose list_changed notifications the component declares it sends.
+	ListChanged ListChangedFamilies
 }
 
 // Discoverer discovers every supported feature exposed by a component.
@@ -69,6 +74,9 @@ type RuntimeOptions struct {
 	Callbacks        Callbacks
 	OnOpen           func()
 	OnClose          func()
+	// DisableStandaloneSSE opens no standalone server-to-client stream, for a runtime with no frontend to deliver
+	// server-initiated messages to. Command runtimes ignore it.
+	DisableStandaloneSSE bool
 }
 
 // FeatureFamily identifies a composite catalog family changed by a component.
