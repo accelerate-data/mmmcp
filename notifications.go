@@ -12,6 +12,11 @@ import (
 	"github.com/obot-platform/mmmcp/config"
 )
 
+const (
+	// cursorClientName is the client name Cursor sends in initialize.
+	cursorClientName = "cursor-vscode"
+)
+
 type configToolSubscriptions struct {
 	mu      sync.Mutex
 	configs map[string]*configToolSubscription
@@ -34,7 +39,74 @@ type frontendBindings struct {
 	sessions map[*mcp.ServerSession]map[frontendBinding]struct{}
 	servers  map[*mcp.ServerSession]*mcp.Server
 	watched  map[*mcp.ServerSession]struct{}
-	wg       sync.WaitGroup
+	// configs holds the configuration ID and frontend server of each stateful session, for NotifyToolsChanged.
+	configs map[*mcp.ServerSession]configSession
+	wg      sync.WaitGroup
+}
+
+type configSession struct {
+	id     string
+	server *mcp.Server
+}
+
+// catalogConfigs records which configuration IDs used each cached catalog, so a component change that invalidates a
+// catalog reaches the sessions of those configurations. The registry's OnRemoved hook keeps it as small as its cache.
+type catalogConfigs struct {
+	mu  sync.Mutex
+	ids map[string]map[string]struct{}
+}
+
+func (c *catalogConfigs) add(fingerprint, id string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.ids == nil {
+		c.ids = make(map[string]map[string]struct{})
+	}
+	if c.ids[fingerprint] == nil {
+		c.ids[fingerprint] = make(map[string]struct{})
+	}
+	c.ids[fingerprint][id] = struct{}{}
+}
+
+func (c *catalogConfigs) remove(fingerprint string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.ids, fingerprint)
+}
+
+// configs returns the configuration IDs that used any of fingerprints.
+func (c *catalogConfigs) configs(fingerprints []string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var result []string
+	seen := make(map[string]struct{})
+	for _, fingerprint := range fingerprints {
+		for id := range c.ids[fingerprint] {
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				result = append(result, id)
+			}
+		}
+	}
+	return result
+}
+
+// notifyCatalogChanged returns a function that tells every open session of the configurations that used the
+// invalidated catalogs that family changed, so their clients list it again. It looks the configurations up now,
+// before the registry forgets the catalogs.
+func (c *Composite) notifyCatalogChanged(fingerprints []string, family component.FeatureFamily) func() {
+	ids := c.catalogConfigs.configs(fingerprints)
+	return func() {
+		notified := make(map[*mcp.Server]struct{})
+		for _, id := range ids {
+			for _, server := range append(c.bindings.serversForConfig(id), c.toolSubscriptions.servers(id)...) {
+				if _, ok := notified[server]; !ok {
+					notified[server] = struct{}{}
+					notifyFeatureChanged(server, family)
+				}
+			}
+		}
+	}
 }
 
 // observe retains snapshots only while a configuration has active listeners.
@@ -44,12 +116,14 @@ func (s *configToolSubscriptions) observe(id, method string, server *mcp.Server,
 	var notify, authorizationNotifications []*mcp.Server
 	if entry != nil {
 		authorizationChanged := authorizationChanged(entry.catalog, compiled, partialAuthorization)
-		if (entry.fingerprint != fingerprint || authorizationChanged) && (entry.toolSearch != toolSearch || !reflect.DeepEqual(entry.catalog.Tools(), compiled.Tools())) {
+		setupDone := setupChanged(entry.catalog, compiled)
+		// A recompile under the same fingerprint, after an expiry or invalidation, is a different catalog.
+		if (entry.catalog != compiled || setupDone || authorizationChanged) && (entry.toolSearch != toolSearch || !reflect.DeepEqual(entry.catalog.Tools(), compiled.Tools())) {
 			for listener := range entry.servers {
 				notify = append(notify, listener)
 			}
 		}
-		if authorizationChanged {
+		if authorizationChanged || setupDone {
 			for listener := range entry.servers {
 				authorizationNotifications = append(authorizationNotifications, listener)
 			}
@@ -90,7 +164,9 @@ func (s *configToolSubscriptions) observe(id, method string, server *mcp.Server,
 	return cleanup
 }
 
-func (b *frontendBindings) bindServer(session *mcp.ServerSession, server *mcp.Server) {
+// bindServer records a stateful session's frontend server and configuration ID, if any, and
+// removes them when the session ends.
+func (b *frontendBindings) bindServer(session *mcp.ServerSession, server *mcp.Server, configID string) {
 	if session == nil || server == nil {
 		return
 	}
@@ -105,6 +181,14 @@ func (b *frontendBindings) bindServer(session *mcp.ServerSession, server *mcp.Se
 		b.servers = make(map[*mcp.ServerSession]*mcp.Server)
 	}
 	b.servers[session] = server
+	// Record the configuration under the lock that registers the watcher, so the session's cleanup
+	// always runs after this insert.
+	if configID != "" {
+		if b.configs == nil {
+			b.configs = make(map[*mcp.ServerSession]configSession)
+		}
+		b.configs[session] = configSession{id: configID, server: server}
+	}
 
 	// Watch the session lifetime even when its last component runtime unbinds.
 	_, watched := b.watched[session]
@@ -128,6 +212,7 @@ func (b *frontendBindings) bindServer(session *mcp.ServerSession, server *mcp.Se
 			delete(b.servers, session)
 			delete(b.sessions, session)
 			delete(b.watched, session)
+			delete(b.configs, session)
 			b.mu.Unlock()
 		}()
 	}
@@ -149,6 +234,70 @@ func (b *frontendBindings) close() error {
 	b.wg.Wait()
 
 	return result
+}
+
+func (b *frontendBindings) serversForConfig(id string) []*mcp.Server {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var result []*mcp.Server
+	for _, config := range b.configs {
+		if config.id == id {
+			result = append(result, config.server)
+		}
+	}
+	return result
+}
+
+func (s *configToolSubscriptions) servers(id string) []*mcp.Server {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry := s.configs[id]
+	if entry == nil {
+		return nil
+	}
+	result := make([]*mcp.Server, 0, len(entry.servers))
+	for server := range entry.servers {
+		result = append(result, server)
+	}
+	return result
+}
+
+// NotifyToolsChanged sends notifications/tools/list_changed to every open session of the
+// configuration ID set with ContextWithConfigID, so clients list tools again. It does nothing
+// when the configuration has no open sessions.
+func (c *Composite) NotifyToolsChanged(id string) {
+	for _, server := range append(c.bindings.serversForConfig(id), c.toolSubscriptions.servers(id)...) {
+		notifyFeatureChanged(server, component.FeatureTools)
+	}
+}
+
+// notifyCursorStream works around Cursor reusing the tool list it fetched in an earlier session:
+// when Cursor opens a session's SSE stream, tell it the tool list changed so it lists tools again.
+// The event store keeps the notification until the stream attaches.
+func (c *Composite) notifyCursorStream(sessionID string) {
+	if server := c.bindings.serverForClient(sessionID, cursorClientName); server != nil {
+		notifyFeatureChanged(server, component.FeatureTools)
+	}
+}
+
+// serverForClient returns the frontend server of the session with this ID when the client that
+// initialized it has this name.
+func (b *frontendBindings) serverForClient(sessionID, clientName string) *mcp.Server {
+	if sessionID == "" {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for session, server := range b.servers {
+		if session.ID() != sessionID {
+			continue
+		}
+		if params := session.InitializeParams(); params != nil && params.ClientInfo != nil && params.ClientInfo.Name == clientName {
+			return server
+		}
+		return nil
+	}
+	return nil
 }
 
 func (b *frontendBindings) bind(session *mcp.ServerSession, fingerprint, componentName string) {
@@ -194,7 +343,8 @@ func (c *Composite) bindFrontendServer(server *mcp.Server) mcp.Middleware {
 	return func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if frontend, ok := req.GetSession().(*mcp.ServerSession); ok {
-				c.bindings.bindServer(frontend, server)
+				configID, _ := ConfigIDFromContext(ctx)
+				c.bindings.bindServer(frontend, server, configID)
 			}
 
 			// Legacy HTTP sessions detach request cancellation in the SDK.
